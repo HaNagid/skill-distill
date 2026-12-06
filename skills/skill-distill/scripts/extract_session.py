@@ -208,7 +208,7 @@ def files_from(name, args):
 def subagents_of(path):
     """Claude session -> its subagent transcripts, main session or sibling agent file.
     Layout is ~/.claude/projects/<slug>/<sessionId>.jsonl with agents in <slug>/<sessionId>/subagents/agent-*.jsonl"""
-    path = Path(path)
+    path = Path(path).resolve()
     session_dir = path.parent / path.stem if path.parent.name != "subagents" else path.parent.parent
     return sorted(glob.glob(str(session_dir / "subagents" / "agent-*.jsonl")))
 
@@ -220,10 +220,13 @@ def summarize(path, fmt=None, include_subagents=False):
     agents = [e[1] for e in events if e[0] == "agent"]
     task = next((e[1] for e in events if e[0] == "user"), "")
     finals = [e[1] for e in events if e[0] == "assistant"]
-    if not finals:  # a subagent reports through SubagentHandback, not a closing assistant message
-        finals = [e[2]["message"] for e in events
-                  if e[0] == "tool" and e[1] == "SubagentHandback"
-                  and isinstance(e[2], dict) and e[2].get("message")][-1:]
+    # A subagent does not close with an assistant message: it reports through SubagentHandback, and any
+    # assistant text before that is progress, not the report. Prefer the handback wherever it exists.
+    handbacks = [e[2]["message"] for e in events
+                 if e[0] == "tool" and e[1] == "SubagentHandback"
+                 and isinstance(e[2], dict) and e[2].get("message")]
+    if handbacks:
+        finals = handbacks[-1:]
     steps, files, n_tools, n_err = [], set(), 0, 0
     for e in events:
         if e[0] == "agent":
@@ -254,13 +257,17 @@ def summarize(path, fmt=None, include_subagents=False):
         "parent_session": agents[0]["parent_session"] if agents else None,
     }
     if include_subagents and fmt == "claude":
-        subs = []
+        subs, skipped = [], []
+        own = Path(path).resolve()
         for sub_path in subagents_of(path):
-            if str(sub_path) == str(path):
+            if Path(sub_path).resolve() == own:
                 continue
             try:
                 sub = summarize(sub_path, "claude")
-            except (SystemExit, OSError, ValueError):
+            except (SystemExit, OSError, ValueError) as err:
+                # Keep the reference useful, but never let an unreadable transcript look like a session
+                # that simply spawned fewer agents.
+                skipped.append({"source": str(sub_path), "error": f"{type(err).__name__}: {err}"[:300]})
                 continue
             if not sub["tool_calls"] and not sub["user_turns"]:
                 continue
@@ -270,6 +277,8 @@ def summarize(path, fmt=None, include_subagents=False):
                          "files_written": sub["files_written"],
                          "started": (sub["agents"] or [{}])[0].get("started")})
         out["subagents"] = subs
+        if skipped:
+            out["subagent_errors"] = skipped
     return out
 
 
@@ -291,6 +300,8 @@ def to_markdown(s):
             if sub["final"]:
                 out += ["", f"final: {clip(sub['final'], 500)}"]
             out += [""]
+    for bad in s.get("subagent_errors") or []:
+        out += [f"**subagent transcript skipped:** `{bad['source']}` — {bad['error']}", ""]
     out += ["", "## Steps", ""]
     out += [f"{i + 1}. {st}" for i, st in enumerate(s["steps"])]
     return "\n".join(out) + "\n"

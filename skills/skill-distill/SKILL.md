@@ -49,6 +49,14 @@ python3 scripts/distill.py init runs/<task> \
 
 `runs/` holds private material (raw session logs, your machine's paths). Never commit it or publish it.
 
+`init` writes `reference/reference.md` and `reference/reference.json` with `extract_session.py`, and for a
+Claude reference it passes `--include-subagents`, so the transcripts a session delegated to are in both
+artifacts: each subagent's task, tool calls, errors and the report it handed back. If you regenerate either
+artifact by hand, pass `--include-subagents` too, or delegated work disappears from the reference.
+
+Parser changes are covered by `python3 scripts/test_extract_session.py` (stdlib `unittest`, synthetic
+fixtures, no dependencies). Run it after touching `extract_session.py`.
+
 Read `runs/<task>/reference/reference.md` all the way through, and look at the reference result itself:
 open it, run it, read the important files. The summary is a map, not the result.
 
