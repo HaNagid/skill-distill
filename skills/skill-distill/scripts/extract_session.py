@@ -3,12 +3,15 @@
 
 Supported logs (auto-detected):
   claude      Claude Code transcript   ~/.claude/projects/<slug>/<session>.jsonl
+              (subagent transcripts at <slug>/<session>/subagents/agent-*.jsonl parse too;
+               their rows carry isSidechain, and the parent session is the row's sessionId)
   codex       Codex rollout            ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
   codex-exec  `codex exec --json` stdout
   omp         oh-my-pi / pi session    ~/.omp/agent/sessions/<slug>/*.jsonl
 
 Usage:
   extract_session.py LOG [-o reference.md] [--json reference.json]
+  extract_session.py LOG --include-subagents [-o ...]   # claude: add the session's subagent transcripts
   extract_session.py --current claude|codex|omp --cwd DIR [-o ...]   # newest session for DIR
 
 System, developer and harness-injected text (AGENTS.md, CLAUDE.md, <system-reminder>, environment
@@ -77,11 +80,22 @@ def text_of(content):
 
 
 # Each parser yields events: ("user", text) ("assistant", text) ("tool", name, input) ("result", output, is_error)
+# A parser may also yield ("agent", {agent_id, parent_session}) once per sidechain it reads, so a
+# transcript taken from a subagent records which session spawned it; summarize() keeps that in
+# `agents`/`parent_session`, which is what groups a session with the transcripts it launched.
 
 def parse_claude(rows):
+    """Claude Code rows. Subagent rows (isSidechain) are real work records: parse them, and report the
+    spawning session once per agent. Only isMeta rows are dropped: those are harness injections."""
+    seen_agents = set()
     for o in rows:
-        if o.get("isMeta") or o.get("isSidechain"):
+        if o.get("isMeta"):
             continue
+        agent = o.get("agentId") if o.get("isSidechain") else None
+        if agent and agent not in seen_agents:
+            seen_agents.add(agent)
+            yield ("agent", {"agent_id": agent, "parent_session": o.get("sessionId"),
+                             "started": o.get("timestamp")})
         m = o.get("message") or {}
         c = m.get("content")
         if o.get("type") == "user":
@@ -191,15 +205,30 @@ def files_from(name, args):
     return files
 
 
-def summarize(path, fmt=None):
+def subagents_of(path):
+    """Claude session -> its subagent transcripts, main session or sibling agent file.
+    Layout is ~/.claude/projects/<slug>/<sessionId>.jsonl with agents in <slug>/<sessionId>/subagents/agent-*.jsonl"""
+    path = Path(path)
+    session_dir = path.parent / path.stem if path.parent.name != "subagents" else path.parent.parent
+    return sorted(glob.glob(str(session_dir / "subagents" / "agent-*.jsonl")))
+
+
+def summarize(path, fmt=None, include_subagents=False):
     rows = read_jsonl(path)
     fmt = fmt or detect(rows)
     events = list(PARSERS[fmt](rows))
+    agents = [e[1] for e in events if e[0] == "agent"]
     task = next((e[1] for e in events if e[0] == "user"), "")
     finals = [e[1] for e in events if e[0] == "assistant"]
+    if not finals:  # a subagent reports through SubagentHandback, not a closing assistant message
+        finals = [e[2]["message"] for e in events
+                  if e[0] == "tool" and e[1] == "SubagentHandback"
+                  and isinstance(e[2], dict) and e[2].get("message")][-1:]
     steps, files, n_tools, n_err = [], set(), 0, 0
     for e in events:
-        if e[0] == "user" and e[1] != task:
+        if e[0] == "agent":
+            steps.append(f"**subagent `{e[1]['agent_id']}`** of session `{e[1]['parent_session']}`")
+        elif e[0] == "user" and e[1] != task:
             steps.append(f"**user:** {clip(e[1], 1500)}")
         elif e[0] == "assistant":
             steps.append(f"**agent:** {clip(e[1], 1200)}")
@@ -215,21 +244,54 @@ def summarize(path, fmt=None):
                 n_err += 1
             if steps:
                 steps[-1] += f"\n    → {'ERROR ' if e[2] else ''}{clip(e[1] or '', CLIP_OUT)}"
-    return {
+    out = {
         "source": str(path), "format": fmt, "task": task,
         "final": finals[-1] if finals else "",
         "user_turns": sum(1 for e in events if e[0] == "user"),
         "tool_calls": n_tools, "tool_errors": n_err,
         "files_written": sorted(files), "steps": steps,
+        "agents": agents,
+        "parent_session": agents[0]["parent_session"] if agents else None,
     }
+    if include_subagents and fmt == "claude":
+        subs = []
+        for sub_path in subagents_of(path):
+            if str(sub_path) == str(path):
+                continue
+            try:
+                sub = summarize(sub_path, "claude")
+            except (SystemExit, OSError, ValueError):
+                continue
+            if not sub["tool_calls"] and not sub["user_turns"]:
+                continue
+            subs.append({"source": str(sub_path), "agent_id": (sub["agents"] or [{}])[0].get("agent_id"),
+                         "task": sub["task"], "final": sub["final"], "user_turns": sub["user_turns"],
+                         "tool_calls": sub["tool_calls"], "tool_errors": sub["tool_errors"],
+                         "files_written": sub["files_written"],
+                         "started": (sub["agents"] or [{}])[0].get("started")})
+        out["subagents"] = subs
+    return out
 
 
 def to_markdown(s):
     out = [f"# Session reference ({s['format']})", "",
-           f"tool calls: {s['tool_calls']} · tool errors: {s['tool_errors']} · user turns: {s['user_turns']}", "",
+           f"tool calls: {s['tool_calls']} · tool errors: {s['tool_errors']} · user turns: {s['user_turns']}", ""]
+    if s.get("agents"):
+        a = s["agents"][0]
+        out += [f"subagent `{a['agent_id']}` · parent session `{a['parent_session']}`", ""]
+    out += [
            "## Task (first user message)", "", s["task"], "",
            "## Final answer", "", s["final"], "",
-           "## Files written", ""] + [f"- {f}" for f in s["files_written"]] + ["", "## Steps", ""]
+           "## Files written", ""] + [f"- {f}" for f in s["files_written"]]
+    if s.get("subagents"):
+        out += ["", f"## Subagents ({len(s['subagents'])})", ""]
+        for sub in s["subagents"]:
+            out += [f"### `{sub['agent_id']}` — {sub['tool_calls']} tool calls, {sub['tool_errors']} errors", "",
+                    f"task: {clip(sub['task'], 300)}"]
+            if sub["final"]:
+                out += ["", f"final: {clip(sub['final'], 500)}"]
+            out += [""]
+    out += ["", "## Steps", ""]
     out += [f"{i + 1}. {st}" for i, st in enumerate(s["steps"])]
     return "\n".join(out) + "\n"
 
@@ -272,11 +334,13 @@ def main():
     ap.add_argument("--format", choices=list(PARSERS))
     ap.add_argument("-o", "--out")
     ap.add_argument("--json")
+    ap.add_argument("--include-subagents", action="store_true",
+                    help="claude only: also summarize the session's subagent transcripts")
     a = ap.parse_args()
     log = a.log or (current(a.current, a.cwd) if a.current else None)
     if not log:
         ap.error("give LOG or --current")
-    s = summarize(log, a.format)
+    s = summarize(log, a.format, a.include_subagents)
     md = to_markdown(s)
     if a.out:
         Path(a.out).write_text(md)

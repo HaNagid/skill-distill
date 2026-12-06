@@ -24,6 +24,7 @@ Get these from the conversation. Ask only for what is missing and cannot be work
 |---|---|
 | student harness + model | must be named by the user. Check that it answers before going further (step 1) |
 | reference session | the current session: `scripts/extract_session.py --current claude --cwd <dir>` (or `codex`, `omp`) |
+| reference subagents | for a Claude session that delegated: `scripts/extract_session.py <session>.jsonl --include-subagents` reads the transcripts its subagents left under `<session>/subagents/` and lists each one's task, tool calls and handback report. Delegated work is often most of the session |
 | task prompt | the first user message of the reference, verbatim. Do not improve it: the student gets the same prompt |
 | starting state | the git commit the reference started from (`git rev-list -1 --before=<session start> HEAD`), or `empty` |
 | where the reference's result lives | the reference's working directory |
