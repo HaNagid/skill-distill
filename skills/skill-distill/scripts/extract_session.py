@@ -239,12 +239,24 @@ def claude_assistant_texts(rows, sidechain):
 def summarize(path, fmt=None, include_subagents=False):
     rows = read_jsonl(path)
     fmt = fmt or detect(rows)
-    events = list(PARSERS[fmt](rows))
-    agents = [e[1] for e in events if e[0] == "agent"]
     subagent = is_subagent_transcript(path, rows)
+    if fmt == "claude" and not subagent:
+        # A session that embeds sidechain rows owns only its own work: a child's tool calls, turns and steps
+        # are the child's, and they are already reported in the Subagents block. Keep the lineage, drop the work.
+        events = list(parse_claude([r for r in rows if not r.get("isSidechain")]))
+        seen = set()
+        for r in rows:
+            agent = r.get("agentId") if r.get("isSidechain") else None
+            if agent and agent not in seen:
+                seen.add(agent)
+                events.append(("agent", {"agent_id": agent, "parent_session": r.get("sessionId"),
+                                         "started": r.get("timestamp")}))
+    else:
+        events = list(PARSERS[fmt](rows))
+    agents = [e[1] for e in events if e[0] == "agent"]
     task = next((e[1] for e in events if e[0] == "user"), "")
     if fmt == "claude":
-        # A session's final answer is its own, never a subagent's: keep to the rows this transcript owns.
+        # A session's final answer is its own, never a subagent's.
         finals = claude_assistant_texts(rows, sidechain=subagent)
     else:
         finals = [e[1] for e in events if e[0] == "assistant"]

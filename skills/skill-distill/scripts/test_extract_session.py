@@ -119,7 +119,8 @@ class SubagentDiscovery(unittest.TestCase):
         self.assertRegex(md, r"### `a1` — \d+ tool calls")
 
     def test_main_session_keeps_its_own_final_answer(self):
-        """A session that embeds sidechain rows is still a session: no handback override, no subagent header."""
+        """A session that embeds sidechain rows is still a session: no handback override, no subagent header,
+        and the child's turns, tool calls and steps are not counted as the session's own work."""
         root = Path(tempfile.mkdtemp())
         main = write_jsonl(root / "proj" / "sess-2.jsonl", [
             user_row("parent task", sidechain=False),
@@ -131,7 +132,13 @@ class SubagentDiscovery(unittest.TestCase):
         summary = es.summarize(main, "claude")
         self.assertFalse(summary["is_subagent"])
         self.assertEqual(summary["final"], "my own answer")
-        self.assertNotIn("· parent session", es.to_markdown(summary))
+        self.assertEqual(summary["user_turns"], 1)
+        self.assertEqual(summary["tool_calls"], 0)
+        self.assertEqual([a["agent_id"] for a in summary["agents"]], ["kid"], "lineage is still reported")
+        md = es.to_markdown(summary)
+        self.assertNotIn("· parent session", md)
+        self.assertNotIn("SubagentHandback", md)
+        self.assertNotIn("child progress", md)
 
     def test_relative_input_does_not_list_itself(self):
         main = self._session()
@@ -152,14 +159,11 @@ class SubagentDiscovery(unittest.TestCase):
 
     def test_unreadable_transcript_is_reported_not_swallowed(self):
         main = self._session()
-        broken = write_jsonl(main.parent / "sess-1" / "subagents" / "agent-a3.jsonl", [user_row("x")])
-        broken.chmod(0o000)
-        try:
-            if os.access(broken, os.R_OK):
-                self.skipTest("running as a user that can read chmod 000 files")
-            summary = es.summarize(main, "claude", include_subagents=True)
-        finally:
-            broken.chmod(0o644)
+        # Deterministic failure that does not depend on permissions: glob matches the directory, opening it
+        # raises IsADirectoryError. A chmod gate would skip under root and leave the branch uncovered.
+        broken = main.parent / "sess-1" / "subagents" / "agent-a3.jsonl"
+        broken.mkdir()
+        summary = es.summarize(main, "claude", include_subagents=True)
         self.assertEqual(len(summary["subagents"]), 2)
         self.assertEqual(len(summary["subagent_errors"]), 1)
         self.assertIn("agent-a3.jsonl", summary["subagent_errors"][0]["source"])
