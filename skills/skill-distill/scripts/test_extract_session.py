@@ -79,8 +79,9 @@ class HandbackSelection(unittest.TestCase):
             assistant_tool("SubagentHandback", {"message": "## Verdict\n\nshipped"}),
             tool_result('{"success":true}'),
         ]
-        d = write_jsonl(Path(tempfile.mkdtemp()) / "agent-a1.jsonl", rows)
+        d = write_jsonl(Path(tempfile.mkdtemp()) / "subagents" / "agent-a1.jsonl", rows)
         summary = es.summarize(d, "claude")
+        self.assertTrue(summary["is_subagent"])
         self.assertIn("Verdict", summary["final"])
         self.assertNotIn("Halfway", summary["final"])
 
@@ -108,6 +109,29 @@ class SubagentDiscovery(unittest.TestCase):
         summary = es.summarize(main, "claude", include_subagents=True)
         self.assertEqual(len(summary["subagents"]), 2)
         self.assertNotIn("subagent_errors", summary)
+
+    def test_rendered_markdown_carries_the_subagents_block(self):
+        """reference.md is what the teacher reads, so assert the rendered block, not just the JSON."""
+        main = self._session()
+        md = es.to_markdown(es.summarize(main, "claude", include_subagents=True))
+        self.assertIn("## Subagents (2)", md)
+        self.assertIn("child report", md)
+        self.assertRegex(md, r"### `a1` — \d+ tool calls")
+
+    def test_main_session_keeps_its_own_final_answer(self):
+        """A session that embeds sidechain rows is still a session: no handback override, no subagent header."""
+        root = Path(tempfile.mkdtemp())
+        main = write_jsonl(root / "proj" / "sess-2.jsonl", [
+            user_row("parent task", sidechain=False),
+            assistant_text("my own answer", sidechain=False),
+            user_row("child task", agent="kid"),
+            assistant_tool("SubagentHandback", {"message": "the child report"}, agent="kid"),
+            assistant_text("child progress", agent="kid"),
+        ])
+        summary = es.summarize(main, "claude")
+        self.assertFalse(summary["is_subagent"])
+        self.assertEqual(summary["final"], "my own answer")
+        self.assertNotIn("· parent session", es.to_markdown(summary))
 
     def test_relative_input_does_not_list_itself(self):
         main = self._session()

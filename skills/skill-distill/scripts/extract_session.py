@@ -213,19 +213,48 @@ def subagents_of(path):
     return sorted(glob.glob(str(session_dir / "subagents" / "agent-*.jsonl")))
 
 
+def is_subagent_transcript(path, rows):
+    """True when this file is one agent's own transcript, not a session's.
+
+    Subagent files live under ``subagents/``. A session file that happens to embed sidechain rows is still a
+    session: its final answer is its own, and it must not be labelled as a subagent."""
+    if Path(path).parent.name == "subagents":
+        return True
+    message_rows = [r for r in rows if r.get("type") in ("user", "assistant")]
+    return bool(message_rows) and all(r.get("isSidechain") for r in message_rows)
+
+
+def claude_assistant_texts(rows, sidechain):
+    """Assistant text from a Claude transcript, restricted to session rows or to sidechain rows."""
+    texts = []
+    for o in rows:
+        if o.get("type") != "assistant" or bool(o.get("isSidechain")) != sidechain:
+            continue
+        for b in (o.get("message") or {}).get("content") or []:
+            if b.get("type") == "text" and b.get("text", "").strip():
+                texts.append(b["text"])
+    return texts
+
+
 def summarize(path, fmt=None, include_subagents=False):
     rows = read_jsonl(path)
     fmt = fmt or detect(rows)
     events = list(PARSERS[fmt](rows))
     agents = [e[1] for e in events if e[0] == "agent"]
+    subagent = is_subagent_transcript(path, rows)
     task = next((e[1] for e in events if e[0] == "user"), "")
-    finals = [e[1] for e in events if e[0] == "assistant"]
+    if fmt == "claude":
+        # A session's final answer is its own, never a subagent's: keep to the rows this transcript owns.
+        finals = claude_assistant_texts(rows, sidechain=subagent)
+    else:
+        finals = [e[1] for e in events if e[0] == "assistant"]
     # A subagent does not close with an assistant message: it reports through SubagentHandback, and any
-    # assistant text before that is progress, not the report. Prefer the handback wherever it exists.
+    # assistant text before that is progress, not the report. Only a subagent's own transcript may take its
+    # handback as the final answer; a session that merely embeds sidechain rows keeps its own.
     handbacks = [e[2]["message"] for e in events
                  if e[0] == "tool" and e[1] == "SubagentHandback"
                  and isinstance(e[2], dict) and e[2].get("message")]
-    if handbacks:
+    if handbacks and subagent:
         finals = handbacks[-1:]
     steps, files, n_tools, n_err = [], set(), 0, 0
     for e in events:
@@ -255,6 +284,7 @@ def summarize(path, fmt=None, include_subagents=False):
         "files_written": sorted(files), "steps": steps,
         "agents": agents,
         "parent_session": agents[0]["parent_session"] if agents else None,
+        "is_subagent": subagent,
     }
     if include_subagents and fmt == "claude":
         subs, skipped = [], []
@@ -285,7 +315,7 @@ def summarize(path, fmt=None, include_subagents=False):
 def to_markdown(s):
     out = [f"# Session reference ({s['format']})", "",
            f"tool calls: {s['tool_calls']} · tool errors: {s['tool_errors']} · user turns: {s['user_turns']}", ""]
-    if s.get("agents"):
+    if s.get("is_subagent") and s.get("agents"):
         a = s["agents"][0]
         out += [f"subagent `{a['agent_id']}` · parent session `{a['parent_session']}`", ""]
     out += [
